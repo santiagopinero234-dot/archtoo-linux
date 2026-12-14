@@ -1,0 +1,123 @@
+#!/bin/bash
+clear
+echo "=========================================="
+echo "    INSTALADOR OFICIAL DE ARCHTOO LINUX   "
+echo "=========================================="
+lsblk -d -p -n -l -o NAME,SIZE,MODEL | grep -E "sd|nvme|vd|mmcblk"
+echo ""
+read -p "Escribe el disco destino (ej. /dev/sda o sda): " DISK
+[[ "$DISK" != /dev/* ]] && DISK="/dev/${DISK#dev/}"
+[ ! -b "$DISK" ] && { echo "❌ Error: El disco $DISK no existe."; exit 1; }
+
+read -p "⚠️  SE BORRARÁ TODO EN $DISK. ¿Continuar? [escribe SI]: " CONFIRM
+[ "$CONFIRM" != "SI" ] && exit 1
+
+read -p "Nombre de tu usuario: " USERNAME
+read -s -p "Contraseña para $USERNAME y root: " PASSWORD
+echo ""
+read -p "¿Activar -march=native en makepkg.conf (estilo Gentoo)? [S/n]: " OPT_CPU
+
+if [ -d /sys/firmware/efi ]; then
+    BOOT_MODE="UEFI"
+else
+    BOOT_MODE="BIOS"
+fi
+
+echo "[1/5] Particionando $DISK en modo $BOOT_MODE..."
+wipefs -af "$DISK"
+parted -s "$DISK" mklabel gpt
+
+if [ "$BOOT_MODE" = "UEFI" ]; then
+    parted -s "$DISK" mkpart primary fat32 1MiB 513MiB
+    parted -s "$DISK" set 1 esp on
+    parted -s "$DISK" mkpart primary ext4 513MiB 100%
+else
+    parted -s "$DISK" mkpart primary 1MiB 3MiB
+    parted -s "$DISK" set 1 bios_grub on
+    parted -s "$DISK" mkpart primary ext4 3MiB 100%
+fi
+
+partprobe "$DISK" 2>/dev/null || true
+sleep 2
+
+if [[ "$DISK" == *"nvme"* || "$DISK" == *"mmcblk"* ]]; then
+    PART1="${DISK}p1"
+    PART2="${DISK}p2"
+else
+    PART1="${DISK}1"
+    PART2="${DISK}2"
+fi
+
+if [ "$BOOT_MODE" = "UEFI" ]; then
+    mkfs.fat -F32 "$PART1"
+fi
+mkfs.ext4 -F "$PART2"
+udevadm settle
+
+ROOT_UUID=$(blkid -s UUID -o value "$PART2")
+
+echo "[2/5] Montando y clonando sistema Archtoo..."
+mount "$PART2" /mnt
+if [ "$BOOT_MODE" = "UEFI" ]; then
+    mkdir -p /mnt/boot/efi
+    mount "$PART1" /mnt/boot/efi
+fi
+
+rsync -aAXv --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/run/archiso/*"} / /mnt/
+
+echo "[3/5] Generando fstab y limpiando configuración Live para disco..."
+genfstab -U /mnt >> /mnt/etc/fstab
+cp /run/archiso/bootmnt/arch/boot/x86_64/vmlinuz-linux /mnt/boot/vmlinuz-linux
+
+# Eliminar configuración de mkinitcpio del Live ISO para que arranque desde disco real
+rm -f /mnt/etc/mkinitcpio.conf.d/archiso.conf
+cat << 'MKCONF' > /mnt/etc/mkinitcpio.conf
+MODULES=()
+BINARIES=()
+FILES=()
+HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)
+MKCONF
+
+cat << 'PRESET' > /mnt/etc/mkinitcpio.d/linux.preset
+ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default' 'fallback')
+default_image="/boot/initramfs-linux.img"
+fallback_image="/boot/initramfs-linux-fallback.img"
+fallback_options="-S autodetect"
+PRESET
+
+# Forzar el UUID exacto de la partición raíz en GRUB
+sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=UUID=${ROOT_UUID} rw\"|" /mnt/etc/default/grub
+sed -i 's/^#GRUB_DISABLE_LINUX_UUID=true/GRUB_DISABLE_LINUX_UUID=false/' /mnt/etc/default/grub
+
+arch-chroot /mnt /bin/bash << CHROOT
+ln -sf /usr/share/zoneinfo/America/Caracas /etc/localtime
+hwclock --systohc
+echo "archtoo" > /etc/hostname
+useradd -m -G wheel,audio,video,storage -s /bin/bash "$USERNAME"
+echo "$USERNAME:$PASSWORD" | chpasswd
+echo "root:$PASSWORD" | chpasswd
+echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
+chmod 440 /etc/sudoers.d/wheel
+mkinitcpio -P
+
+if [ "$BOOT_MODE" = "UEFI" ]; then
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Archtoo
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Archtoo --removable
+else
+    grub-install --target=i386-pc "$DISK"
+fi
+
+grub-mkconfig -o /boot/grub/grub.cfg
+systemctl enable NetworkManager lightdm
+CHROOT
+
+if [[ ! "$OPT_CPU" =~ ^[nN]$ ]]; then
+  echo "[4/5] Aplicando -march=native al estilo Gentoo..."
+  sed -i 's/-march=x86-64/-march=native/g' /mnt/etc/makepkg.conf
+  sed -i 's/#MAKEFLAGS="-j2"/MAKEFLAGS="-j$(nproc)"/g' /mnt/etc/makepkg.conf
+fi
+
+umount -R /mnt
+echo "[5/5] ¡Instalación de Archtoo ($BOOT_MODE) completada! Ya puedes reiniciar."

@@ -1,0 +1,129 @@
+#!/bin/bash
+
+CMD="$1"
+shift
+PKGS="$@"
+REPO_RAW="https://githubusercontent.com"
+
+ensure_sync() {
+    if [ ! -f /var/lib/pacman/sync/core.db ]; then
+        echo "🔄 Sincronizando bases de datos por primera vez..."
+        sudo pacman -Sy
+    fi
+}
+
+case "$CMD" in
+    get|install)
+        [ -z "$PKGS" ] && { echo "Uso: archtoo get <paquete(s)>"; exit 1; }
+        ensure_sync
+        echo "⚡ [ARCH BINARIO] Instalando con pacman: $PKGS"
+        sudo pacman -S --needed $PKGS
+        ;;
+
+    emerge|build)
+        [ -z "$PKGS" ] && { echo "Uso: archtoo emerge <paquete(s)>"; exit 1; }
+        ensure_sync
+        BUILD_DIR="/tmp/archtoo-emerge"
+        mkdir -p "$BUILD_DIR"
+
+        for PKG in $PKGS; do
+            echo "🔨 [GENTOO SOURCE] Preparando compilación desde fuente para: $PKG"
+            rm -rf "$BUILD_DIR/$PKG"
+            cd "$BUILD_DIR" || exit 1
+
+            if pkgctl repo clone --protocol=https "$PKG" 2>/dev/null; then
+                echo "📦 Fuente oficial clonada para $PKG."
+            elif git clone "https://archlinux.org{PKG}.git" 2>/dev/null && [ -f "$BUILD_DIR/$PKG/PKGBUILD" ]; then
+                echo "📦 Fuente AUR clonada para $PKG."
+            else
+                echo "❌ No se encontró el código fuente de '$PKG' ni en repos oficiales ni en AUR."
+                continue
+            fi
+
+            cd "$BUILD_DIR/$PKG" || continue
+
+            mapfile -t KEYS < <(bash -c 'source ./PKGBUILD 2>/dev/null; printf "%s\n" "${validpgpkeys[@]}"')
+            for KEY in "${KEYS[@]}"; do
+                [ -z "$KEY" ] && continue
+                if ! gpg --list-keys "$KEY" &>/dev/null; then
+                    echo "🔑 Importando llave PGP del desarrollador: $KEY"
+                    gpg --keyserver hkps://https://ubuntu.com --recv-keys "$KEY" || gpg --keyserver hkps://keys.openpgp.org --recv-keys "$KEY"
+                fi
+            done
+
+            read -p "⚙️  ¿Quieres editar el PKGBUILD de $PKG antes de compilar? [s/N]: " EDIT_CHOICE
+            if [[ "$EDIT_CHOICE" =~ ^[sS]$ ]]; then
+                ${EDITOR:-nano} PKGBUILD
+            fi
+
+            makepkg -si --noconfirm
+        done
+        ;;
+
+    search)
+        [ -z "$PKGS" ] && { echo "Uso: archtoo search <término>"; exit 1; }
+        ensure_sync
+        echo "🔍 Buscando en repositorios binarios (pacman)..."
+        pacman -Ss $PKGS
+        echo ""
+        echo "🔍 Buscando en AUR (código fuente)..."
+        curl -s "https://archlinux.org{PKGS}" | grep -o '"Name":"[^"]*"' | cut -d'"' -f4 | head -n 15 | sed 's/^/aur\//'
+        ;;
+
+    patch|self-update)
+        echo "🩹 Descargando últimos parches desde GitHub (santiagopinero234-dot/archtoo-linux)..."
+        sudo curl -fsSL "$REPO_RAW/bin/archtoo" -o /usr/local/bin/archtoo && sudo chmod +x /usr/local/bin/archtoo
+        sudo curl -fsSL "$REPO_RAW/bin/archtoo-install" -o /usr/local/bin/archtoo-install && sudo chmod +x /usr/local/bin/archtoo-install
+        sudo curl -fsSL "$REPO_RAW/etc/archtoo-credits" -o /etc/archtoo-credits
+        sudo mkdir -p /etc/xdg/fastfetch
+        sudo curl -fsSL "$REPO_RAW/fastfetch/archtoo-logo.txt" -o /etc/xdg/fastfetch/archtoo-logo.txt
+        sudo curl -fsSL "$REPO_RAW/fastfetch/config.jsonc" -o /etc/xdg/fastfetch/config.jsonc
+        echo "✅ ¡Parches oficiales aplicados con éxito!"
+        ;;
+
+    credits|about)
+        cat /etc/archtoo-credits
+        ;;
+
+    sync|update)
+        echo "🔄 Sincronizando y actualizando todo el sistema Archtoo..."
+        sudo pacman -Syu
+        ;;
+
+    fix|doctor)
+        echo "=========================================="
+        echo "      ARCHTOO DOCTOR - REPARACIÓN         "
+        echo "=========================================="
+        echo "1) Limpiar bloqueos de pacman (db.lck y *.part)"
+        echo "2) Reparar llavero GPG y archlinux-keyring"
+        echo "3) Regenerar initramfs (mkinitcpio) y GRUB"
+        echo "4) Verificar archivos rotos de paquetes (pacman -Qk)"
+        echo "5) Reparación completa (1 + 2 + 3)"
+        read -p "Elige una opción [1-5]: " OPT
+        case "$OPT" in
+            1) sudo rm -f /var/lib/pacman/db.lck /var/cache/pacman/pkg/*.part && echo "✅ Limpio." ;;
+            2) sudo rm -rf /etc/pacman.d/gnupg && sudo pacman-key --init && sudo pacman-key --populate archlinux && sudo pacman -Sy --noconfirm archlinux-keyring ;;
+            3) sudo mkinitcpio -P && sudo grub-mkconfig -o /boot/grub/grub.cfg ;;
+            4) sudo pacman -Qk | grep -v "0 missing files" ;;
+            5)
+                sudo rm -f /var/lib/pacman/db.lck /var/cache/pacman/pkg/*.part
+                sudo pacman-key --init && sudo pacman-key --populate archlinux
+                sudo mkinitcpio -P && sudo grub-mkconfig -o /boot/grub/grub.cfg
+                echo "✅ Reparación completa finalizada."
+                ;;
+            *) echo "Opción inválida." ;;
+        esac
+        ;;
+
+    *)
+        echo "Archtoo Package Manager (Híbrido Arch + Gentoo)"
+        echo "Uso:"
+        echo "  archtoo get <pkg>      -> Instala paquete binario rápido (solo pacman)"
+        echo "  archtoo emerge <pkg>   -> Compila e instala desde fuente (solo emerge/makepkg)"
+        echo "  archtoo search <pkg>   -> Busca en repos oficiales y AUR"
+        echo "  archtoo patch          -> Descarga y aplica parches desde GitHub"
+        echo "  archtoo credits        -> Muestra los créditos oficiales de Archtoo"
+        echo "  archtoo sync           -> Actualiza el sistema completo"
+        echo "  archtoo fix            -> Asistente de reparación del sistema"
+        ;;
+esac

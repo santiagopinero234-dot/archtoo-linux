@@ -1,0 +1,27 @@
+{
+  "$schema": "https://github.com",
+  "logo": {
+    "type": "file",
+    "source": "/etc/xdg/fastfetch/archtoo-logo.txt",
+    "padding": { "top": 1, "left": 2, "right": 3 },
+    "color": { "1": "38;2;23;147;209", "2": "38;2;157;101;255" }
+  },
+  "display": {
+    "separator": " │ ",
+    "color": { "keys": "38;2;23;147;209", "title": "38;2;157;101;255", "separator": "38;2;100;100;120" }
+  },
+  "modules": [
+    { "type": "title", "format": "╭─ {user-name-colored}@{host-name-colored}" },
+    { "type": "os", "key": "│   OS      ", "format": "Archtoo Linux ({3})" },
+    { "type": "kernel", "key": "│   Kernel  " },
+    { "type": "packages", "key": "│     Paquetes" },
+    { "type": "shell", "key": "│   Shell   " },
+    { "type": "de", "key": "│   Entorno " },
+    { "type": "terminal", "key": "│   Terminal" },
+    { "type": "cpu", "key": "│   CPU     " },
+    { "type": "gpu", "key": "│     GPU     " },
+    { "type": "memory", "key": "│   RAM     " },
+    { "type": "custom", "format": "╰──────────────────────────────────────" },
+    { "type": "colors", "paddingLeft": 2, "symbol": "diamond" }
+  ]
+}
