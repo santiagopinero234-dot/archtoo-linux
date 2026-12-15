@@ -1,21 +1,25 @@
 #!/bin/bash
+set -e
+
+if [ "$EUID" -ne 0 ]; then
+    echo "❌ Error: Ejecuta este instalador con sudo (sudo archtoo-install)."
+    exit 1
+fi
+
 clear
 echo "=========================================="
 echo "    INSTALADOR OFICIAL DE ARCHTOO LINUX   "
 echo "=========================================="
-lsblk -d -p -n -l -o NAME,SIZE,MODEL | grep -E "sd|nvme|vd|mmcblk"
+echo "1) Instalación Automática (Borra y particiona todo un disco)"
+echo "2) Instalación Manual (Usa particiones ya montadas en /mnt)"
 echo ""
-read -p "Escribe el disco destino (ej. /dev/sda o sda): " DISK
-[[ "$DISK" != /dev/* ]] && DISK="/dev/${DISK#dev/}"
-[ ! -b "$DISK" ] && { echo "❌ Error: El disco $DISK no existe."; exit 1; }
+read -p "Elige el modo de particionado [1/2]: " INSTALL_MODE
 
-read -p "⚠️  SE BORRARÁ TODO EN $DISK. ¿Continuar? [escribe SI]: " CONFIRM
-[ "$CONFIRM" != "SI" ] && exit 1
-
-read -p "Nombre de tu usuario: " USERNAME
-read -s -p "Contraseña para $USERNAME y root: " PASSWORD
 echo ""
-read -p "¿Activar -march=native en makepkg.conf (estilo Gentoo)? [S/n]: " OPT_CPU
+echo "Elige la edición del sistema a instalar:"
+echo "1) Completa (Con entorno de escritorio XFCE4 + LightDM)"
+echo "2) Minimal / Pelada (Solo terminal TTY, sin entorno gráfico ni LightDM)"
+read -p "Elige edición [1/2]: " EDITION_MODE
 
 if [ -d /sys/firmware/efi ]; then
     BOOT_MODE="UEFI"
@@ -23,56 +27,105 @@ else
     BOOT_MODE="BIOS"
 fi
 
-echo "[1/5] Particionando $DISK en modo $BOOT_MODE..."
-wipefs -af "$DISK"
-parted -s "$DISK" mklabel gpt
+if [ "$INSTALL_MODE" = "1" ]; then
+    echo ""
+    lsblk -d -p -n -l -o NAME,SIZE,MODEL | grep -E "sd|nvme|vd|mmcblk"
+    echo ""
+    read -p "Escribe el disco destino (ej. /dev/sda o sda): " DISK
+    [[ "$DISK" != /dev/* ]] && DISK="/dev/${DISK#dev/}"
+    [ ! -b "$DISK" ] && { echo "❌ Error: El disco $DISK no existe."; exit 1; }
 
-if [ "$BOOT_MODE" = "UEFI" ]; then
-    parted -s "$DISK" mkpart primary fat32 1MiB 513MiB
-    parted -s "$DISK" set 1 esp on
-    parted -s "$DISK" mkpart primary ext4 513MiB 100%
+    read -p "⚠️  SE BORRARÁ TODO EN $DISK. ¿Continuar? [escribe SI]: " CONFIRM
+    [ "$CONFIRM" != "SI" ] && exit 1
+
+    echo "[1/5] Particionando $DISK en modo $BOOT_MODE..."
+    wipefs -af "$DISK"
+    parted -s "$DISK" mklabel gpt
+
+    if [ "$BOOT_MODE" = "UEFI" ]; then
+        parted -s "$DISK" mkpart primary fat32 1MiB 513MiB
+        parted -s "$DISK" set 1 esp on
+        parted -s "$DISK" mkpart primary ext4 513MiB 100%
+    else
+        parted -s "$DISK" mkpart primary 1MiB 3MiB
+        parted -s "$DISK" set 1 bios_grub on
+        parted -s "$DISK" mkpart primary ext4 3MiB 100%
+    fi
+
+    partprobe "$DISK" 2>/dev/null || true
+    sleep 2
+
+    if [[ "$DISK" == *"nvme"* || "$DISK" == *"mmcblk"* ]]; then
+        PART1="${DISK}p1"
+        PART2="${DISK}p2"
+    else
+        PART1="${DISK}1"
+        PART2="${DISK}2"
+    fi
+
+    if [ "$BOOT_MODE" = "UEFI" ]; then
+        mkfs.fat -F32 "$PART1"
+    fi
+    mkfs.ext4 -F "$PART2"
+    udevadm settle
+
+    mount "$PART2" /mnt
+    if [ "$BOOT_MODE" = "UEFI" ]; then
+        mkdir -p /mnt/boot/efi
+        mount "$PART1" /mnt/boot/efi
+    fi
+
+elif [ "$INSTALL_MODE" = "2" ]; then
+    echo ""
+    echo "=== MODO MANUAL ==="
+    if ! mountpoint -q /mnt; then
+        echo "❌ Error: No hay ninguna partición raíz montada en /mnt."
+        echo "Ejemplo: mount /dev/sda2 /mnt  (y si es UEFI: mount /dev/sda1 /mnt/boot/efi)"
+        exit 1
+    fi
+
+    if [ "$BOOT_MODE" = "UEFI" ] && ! mountpoint -q /mnt/boot/efi && ! mountpoint -q /mnt/boot; then
+        echo "⚠️  Aviso: Estás en modo UEFI pero no detecté /mnt/boot/efi montado."
+        read -p "¿Continuar de todas formas? [s/N]: " CONT_UEFI
+        [[ ! "$CONT_UEFI" =~ ^[sS]$ ]] && exit 1
+    elif [ "$BOOT_MODE" = "BIOS" ]; then
+        lsblk -d -p -n -l -o NAME,SIZE,MODEL | grep -E "sd|nvme|vd|mmcblk"
+        read -p "Escribe el disco donde instalar GRUB MBR (ej. /dev/sda): " DISK
+        [[ "$DISK" != /dev/* ]] && DISK="/dev/${DISK#dev/}"
+        [ ! -b "$DISK" ] && { echo "❌ Error: El disco $DISK no existe."; exit 1; }
+    fi
 else
-    parted -s "$DISK" mkpart primary 1MiB 3MiB
-    parted -s "$DISK" set 1 bios_grub on
-    parted -s "$DISK" mkpart primary ext4 3MiB 100%
+    echo "❌ Opción inválida."
+    exit 1
 fi
 
-partprobe "$DISK" 2>/dev/null || true
-sleep 2
+read -p "Nombre de tu usuario: " USERNAME
+read -s -p "Contraseña para $USERNAME y root: " PASSWORD
+echo ""
+read -p "¿Activar -march=native en makepkg.conf (estilo Gentoo)? [S/n]: " OPT_CPU
 
-if [[ "$DISK" == *"nvme"* || "$DISK" == *"mmcblk"* ]]; then
-    PART1="${DISK}p1"
-    PART2="${DISK}p2"
+ROOT_DEV=$(findmnt -n -o SOURCE /mnt)
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT_DEV")
+
+echo "[2/5] Clonando sistema Archtoo en /mnt..."
+rsync -aAX --info=progress2 --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/run/archiso/*","/boot/*","/etc/fstab"} / /mnt/
+
+echo "[3/5] Generando fstab, kernel y limpiando configuración Live..."
+genfstab -U /mnt > /mnt/etc/fstab
+mkdir -p /mnt/boot/grub
+
+if [ -f "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then
+    cp "/usr/lib/modules/$(uname -r)/vmlinuz" /mnt/boot/vmlinuz-linux
+elif [ -f "/run/archiso/bootmnt/arch/boot/x86_64/vmlinuz-linux" ]; then
+    cp "/run/archiso/bootmnt/arch/boot/x86_64/vmlinuz-linux" /mnt/boot/vmlinuz-linux
 else
-    PART1="${DISK}1"
-    PART2="${DISK}2"
+    echo "❌ Error crítico: No se encontró la imagen del kernel vmlinuz."
+    exit 1
 fi
 
-if [ "$BOOT_MODE" = "UEFI" ]; then
-    mkfs.fat -F32 "$PART1"
-fi
-mkfs.ext4 -F "$PART2"
-udevadm settle
-
-ROOT_UUID=$(blkid -s UUID -o value "$PART2")
-
-echo "[2/5] Montando y clonando sistema Archtoo..."
-mount "$PART2" /mnt
-if [ "$BOOT_MODE" = "UEFI" ]; then
-    mkdir -p /mnt/boot/efi
-    mount "$PART1" /mnt/boot/efi
-fi
-
-rsync -aAXv --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/run/archiso/*"} / /mnt/
-
-echo "[3/5] Generando fstab y limpiando configuración Live para disco..."
-genfstab -U /mnt >> /mnt/etc/fstab
-cp /run/archiso/bootmnt/arch/boot/x86_64/vmlinuz-linux /mnt/boot/vmlinuz-linux
-
-# Eliminar configuración de mkinitcpio del Live ISO para que arranque desde disco real
 rm -f /mnt/etc/mkinitcpio.conf.d/archiso.conf
 cat << 'MKCONF' > /mnt/etc/mkinitcpio.conf
-MODULES=()
+MODULES=(ahci nvme sd_mod virtio_blk virtio_pci virtio_scsi)
 BINARIES=()
 FILES=()
 HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)
@@ -87,36 +140,77 @@ fallback_image="/boot/initramfs-linux-fallback.img"
 fallback_options="-S autodetect"
 PRESET
 
-# Forzar el UUID exacto de la partición raíz en GRUB
-sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=UUID=${ROOT_UUID} rw\"|" /mnt/etc/default/grub
-sed -i 's/^#GRUB_DISABLE_LINUX_UUID=true/GRUB_DISABLE_LINUX_UUID=false/' /mnt/etc/default/grub
+echo "KEYMAP=us" > /mnt/etc/vconsole.conf
 
-arch-chroot /mnt /bin/bash << CHROOT
+find /mnt/etc/lightdm -type f -name "*.conf" -exec sed -i -E "s/^autologin-user=root/#autologin-user=root/g; s/^autologin-user=/#autologin-user=/g" {} + 2>/dev/null || true
+
+cat << GRUBDEF > /mnt/etc/default/grub
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=3
+GRUB_DISTRIBUTOR="Archtoo"
+GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet"
+GRUB_CMDLINE_LINUX="root=UUID=${ROOT_UUID} rw"
+GRUB_PRELOAD_MODULES="part_gpt part_msdos"
+GRUB_DISABLE_LINUX_UUID=false
+GRUB_DISABLE_RECOVERY=true
+GRUBDEF
+
+export TARGET_USER="$USERNAME"
+export TARGET_PASS="$PASSWORD"
+export TARGET_DISK="$DISK"
+export TARGET_BOOT="$BOOT_MODE"
+export TARGET_EDITION="$EDITION_MODE"
+
+arch-chroot /mnt /bin/bash << 'CHROOT'
+set -e
 ln -sf /usr/share/zoneinfo/America/Caracas /etc/localtime
 hwclock --systohc
 echo "archtoo" > /etc/hostname
-useradd -m -G wheel,audio,video,storage -s /bin/bash "$USERNAME"
-echo "$USERNAME:$PASSWORD" | chpasswd
-echo "root:$PASSWORD" | chpasswd
+
+for u in liveuser arch archtoo; do
+    if [ "$u" != "$TARGET_USER" ] && id "$u" &>/dev/null; then
+        userdel -r "$u" 2>/dev/null || true
+    fi
+done
+
+if ! id "$TARGET_USER" &>/dev/null; then
+    useradd -m -G wheel,audio,video,storage -s /bin/bash "$TARGET_USER"
+fi
+
+echo "$TARGET_USER:$TARGET_PASS" | chpasswd
+echo "root:$TARGET_PASS" | chpasswd
 echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
 chmod 440 /etc/sudoers.d/wheel
+
 mkinitcpio -P
 
-if [ "$BOOT_MODE" = "UEFI" ]; then
-    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Archtoo
-    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Archtoo --removable
+if [ "$TARGET_BOOT" = "UEFI" ]; then
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --recheck
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Archtoo --recheck || true
 else
-    grub-install --target=i386-pc "$DISK"
+    grub-install --target=i386-pc --recheck "$TARGET_DISK"
 fi
 
 grub-mkconfig -o /boot/grub/grub.cfg
-systemctl enable NetworkManager lightdm
+systemctl enable NetworkManager
+
+if [ "$TARGET_EDITION" = "2" ]; then
+    echo "Configurando sistema en modo Minimal / Pelado (Solo TTY)..."
+    systemctl disable lightdm 2>/dev/null || true
+    systemctl set-default multi-user.target
+    pacman -Rns --noconfirm xfce4 xfce4-goodies lightdm lightdm-gtk-greeter 2>/dev/null || true
+else
+    systemctl enable lightdm
+    systemctl set-default graphical.target
+fi
 CHROOT
 
+unset TARGET_USER TARGET_PASS TARGET_DISK TARGET_BOOT TARGET_EDITION
+
 if [[ ! "$OPT_CPU" =~ ^[nN]$ ]]; then
-  echo "[4/5] Aplicando -march=native al estilo Gentoo..."
-  sed -i 's/-march=x86-64/-march=native/g' /mnt/etc/makepkg.conf
-  sed -i 's/#MAKEFLAGS="-j2"/MAKEFLAGS="-j$(nproc)"/g' /mnt/etc/makepkg.conf
+    echo "[4/5] Aplicando -march=native al estilo Gentoo..."
+    sed -i 's/-march=x86-64/-march=native/g' /mnt/etc/makepkg.conf
+    sed -i 's/#MAKEFLAGS="-j2"/MAKEFLAGS="-j$(nproc)"/g' /mnt/etc/makepkg.conf
 fi
 
 umount -R /mnt

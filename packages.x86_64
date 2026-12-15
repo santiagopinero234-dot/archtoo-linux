@@ -144,12 +144,8 @@ base-devel
 ccache
 git
 devtools
-nano
 htop
 fastfetch
 ttf-jetbrains-mono-nerd
-rsync
-parted
-dosfstools
-grub
-efibootmgr
+distrobox
+podman
