@@ -3,7 +3,7 @@
 CMD="$1"
 shift
 PKGS="$@"
-REPO_RAW="https://githubusercontent.com{U}/archtoo-linux/main"
+REPO_RAW="https://raw.githubusercontent.com/santiagopinero234-dot/archtoo-linux/main"
 
 ensure_sync() {
     if [ ! -f /var/lib/pacman/sync/core.db ]; then
